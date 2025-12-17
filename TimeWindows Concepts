@@ -1,0 +1,91 @@
+@Configuration
+public class FinancialTopology {
+
+    private static final Duration TTL = Duration.ofSeconds(15);
+
+    public Topology buildFinancialTopology() {
+
+        StreamsBuilder builder = new StreamsBuilder();
+
+        // ---------------- Serdes ----------------
+        Serde<ActivityKey> activityKeySerde = new JsonSerde<>(ActivityKey.class);
+        Serde<PermissionEvent> permissionEventSerde = new JsonSerde<>(PermissionEvent.class);
+        Serde<CombinedResult> combinedResultSerde = new JsonSerde<>(CombinedResult.class);
+
+        // ---------------- Input Streams ----------------
+        KStream<ActivityKey, PermissionEvent> equityStream =
+                builder.stream("equity-topic",
+                        Consumed.with(activityKeySerde, permissionEventSerde));
+
+        KStream<ActivityKey, PermissionEvent> debtStream =
+                builder.stream("debt-topic",
+                        Consumed.with(activityKeySerde, permissionEventSerde));
+
+        // ---------------- Window Definition ----------------
+        TimeWindows windows = TimeWindows.ofSizeWithNoGrace(TTL);
+
+        // ---------------- Windowed Tables ----------------
+        KTable<Windowed<ActivityKey>, PermissionEvent> equityTable =
+                equityStream
+                        .groupByKey(Grouped.with(activityKeySerde, permissionEventSerde))
+                        .windowedBy(windows)
+                        .reduce(
+                                (oldV, newV) -> newV,
+                                Materialized.with(activityKeySerde, permissionEventSerde)
+                        );
+
+        KTable<Windowed<ActivityKey>, PermissionEvent> debtTable =
+                debtStream
+                        .groupByKey(Grouped.with(activityKeySerde, permissionEventSerde))
+                        .windowedBy(windows)
+                        .reduce(
+                                (oldV, newV) -> newV,
+                                Materialized.with(activityKeySerde, permissionEventSerde)
+                        );
+
+        // ---------------- LEFT JOIN (EQ driven) ----------------
+        KTable<Windowed<ActivityKey>, CombinedResult> joinedTable =
+                equityTable.leftJoin(
+                        debtTable,
+                        (equity, debt) -> {
+
+                            Permission equityPermission =
+                                    equity != null
+                                            ? equity.toPermisssionEnum()
+                                            : Permission.PROHIBITED;
+
+                            Permission debtPermission =
+                                    debt != null
+                                            ? debt.toPermisssionEnum()
+                                            : Permission.PROHIBITED;
+
+                            Long permittedId = null;
+                            if (equity != null) {
+                                permittedId = equity.getPermittedId();
+                            } else if (debt != null) {
+                                permittedId = debt.getPermittedId();
+                            }
+
+                            return new CombinedResult(
+                                    permittedId,
+                                    equityPermission,
+                                    debtPermission,
+                                    ScopeCalculator.calculatorScope(
+                                            equityPermission,
+                                            debtPermission
+                                    )
+                            );
+                        }
+                );
+
+        // ---------------- Output (remove window) ----------------
+        joinedTable
+                .toStream()
+                .map((windowedKey, value) ->
+                        KeyValue.pair(windowedKey.key(), value))
+                .to("output-topic",
+                        Produced.with(activityKeySerde, combinedResultSerde));
+
+        return builder.build();
+    }
+}
