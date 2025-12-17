@@ -1,0 +1,92 @@
+Here is Time Duration -- 15 sec
+
+
+@Configuration
+public class FinancialTopology {
+
+    public Topology buildFinancialTopology() {
+
+        System.out.println("Building Financial Topology with 15s wait...");
+
+        StreamsBuilder builder = new StreamsBuilder();
+
+        // ---------------- Serdes ----------------
+        Serde<ActivityKey> activityKeySerde = new JsonSerde<>(ActivityKey.class);
+        Serde<PermissionEvent> permissionEventSerde = new JsonSerde<>(PermissionEvent.class);
+        Serde<CombinedResult> combinedResultSerde = new JsonSerde<>(CombinedResult.class);
+
+        // ---------------- Streams ----------------
+        KStream<ActivityKey, PermissionEvent> equityStream =
+                builder.stream("equity-act",
+                        Consumed.with(activityKeySerde, permissionEventSerde));
+
+        KStream<ActivityKey, PermissionEvent> debtStream =
+                builder.stream("debt-act",
+                        Consumed.with(activityKeySerde, permissionEventSerde));
+
+        // ---------------- Join Window ----------------
+        JoinWindows joinWindows =
+                JoinWindows.ofTimeDifferenceWithNoGrace(Duration.ofSeconds(15));
+
+        // ---------------- OUTER JOIN ----------------
+        KStream<ActivityKey, CombinedResult> joinedStream =
+                equityStream.outerJoin(
+                        debtStream,
+                        (equityEvent, debtEvent) -> {
+
+                            Permission equityPermission =
+                                    equityEvent != null
+                                            ? equityEvent.toPermisssionEnum()
+                                            : Permission.PROHIBITED;
+
+                            Permission debtPermission =
+                                    debtEvent != null
+                                            ? debtEvent.toPermisssionEnum()
+                                            : Permission.PROHIBITED;
+
+                            Long permittedId = null;
+                            if (equityEvent != null) {
+                                permittedId = equityEvent.getPermittedId();
+                            } else if (debtEvent != null) {
+                                permittedId = debtEvent.getPermittedId();
+                            }
+
+                            return new CombinedResult(
+                                    permittedId,
+                                    equityPermission,
+                                    debtPermission,
+                                    ScopeCalculator.calculatorScope(
+                                            equityPermission,
+                                            debtPermission
+                                    )
+                            );
+                        },
+                        joinWindows,
+                        StreamJoined.with(
+                                activityKeySerde,
+                                permissionEventSerde,
+                                permissionEventSerde
+                        )
+                );
+
+        // ---------------- WAIT 15s THEN EMIT ----------------
+        KTable<ActivityKey, CombinedResult> finalTable =
+                joinedStream
+                        .groupByKey(Grouped.with(activityKeySerde, combinedResultSerde))
+                        .reduce((_, newVal) -> newVal)
+                        .suppress(
+                                Suppressed.untilTimeLimit(
+                                        Duration.ofSeconds(15),
+                                        Suppressed.BufferConfig.unbounded()
+                                )
+                        );
+
+        // ---------------- OUTPUT ----------------
+        finalTable
+                .toStream()
+                .to("output-act",
+                        Produced.with(activityKeySerde, combinedResultSerde));
+
+        return builder.build();
+    }
+}
