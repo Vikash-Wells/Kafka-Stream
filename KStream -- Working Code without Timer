@@ -1,0 +1,81 @@
+package com.kstream.kstream_ktable_application.service;
+
+import com.kstream.kstream_ktable_application.model.*;
+import com.kstream.kstream_ktable_application.serdes.JsonSerde;
+import org.apache.kafka.common.serialization.Serde;
+import org.apache.kafka.streams.*;
+import org.apache.kafka.streams.kstream.*;
+import org.springframework.context.annotation.Configuration;
+
+import java.time.Duration;
+
+@Configuration
+public class FinancialTopology {
+
+    private static final Duration TTL = Duration.ofSeconds(15);
+
+    public Topology buildFinancialTopology() {
+
+        StreamsBuilder builder = new StreamsBuilder();
+
+        // ---------- Serdes ----------
+        Serde<ActivityKey> activityKeySerde = new JsonSerde<>(ActivityKey.class);
+        Serde<PermissionEvent> permissionEventSerde = new JsonSerde<>(PermissionEvent.class);
+        Serde<TaggedPermissionEvent> taggedSerde = new JsonSerde<>(TaggedPermissionEvent.class);
+        Serde<CombinedResult> combinedResultSerde = new JsonSerde<>(CombinedResult.class);
+
+        // ---------- Input Streams ----------
+        KStream<ActivityKey, PermissionEvent> equityStream =
+                builder.stream("equity-topic",
+                        Consumed.with(activityKeySerde, permissionEventSerde));
+
+        KStream<ActivityKey, PermissionEvent> debtStream =
+                builder.stream("debt-topic",
+                        Consumed.with(activityKeySerde, permissionEventSerde));
+
+        // ---------- Tag source ----------
+        KStream<ActivityKey, TaggedPermissionEvent> equityTagged =
+                equityStream.mapValues(v -> new TaggedPermissionEvent(SourceType.EQUITY, v));
+
+        KStream<ActivityKey, TaggedPermissionEvent> debtTagged =
+                debtStream.mapValues(v -> new TaggedPermissionEvent(SourceType.DEBT, v));
+
+        // ---------- Merge ----------
+        KStream<ActivityKey, TaggedPermissionEvent> merged =
+                equityTagged.merge(debtTagged);
+
+        // ---------- Group and Aggregate (Non-windowed) ----------
+        KTable<ActivityKey, CombinedResult> stateTable =
+                merged
+                        .groupByKey(Grouped.with(activityKeySerde, taggedSerde))
+                        .aggregate(
+                                CombinedResult::new,
+                                (key, tagged, state) -> {
+                                    // Create a new object to ensure change detection
+                                    CombinedResult newState = new CombinedResult(state);
+
+                                    Permission p = tagged.getEvent().toPermisssionEnum();
+
+                                    if (tagged.getSource() == SourceType.EQUITY) {
+                                        newState.setEquityPermission(p);
+                                    } else {
+                                        newState.setDebtPermission(p);
+                                    }
+
+                                    newState.setPermittedId(tagged.getEvent().getPermittedId());
+                                    newState.recalculateScope();
+
+                                    return newState;
+                                },
+                                Materialized.with(activityKeySerde, combinedResultSerde)
+                        );
+
+        // ---------- Output Partial + Final Results ----------
+        stateTable
+                .toStream()
+                .filter((key, value) -> value != null)
+                .to("output-topic", Produced.with(activityKeySerde, combinedResultSerde));
+
+        return builder.build();
+    }
+}
